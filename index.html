@@ -391,7 +391,7 @@ p b { color: var(--text); font-weight: 800; }
 		<div id="loading">
 			<div class="wrap">
 				<header>
-					<div class="level">Crystal Isles</div>
+					<div class="level">3D Speed Collectathon</div>
 					<h1>Find every gem and Portal Magic</h1>
 					<div class="sub">The clock stops when you have them all.</div>
 				</header>
@@ -481,9 +481,238 @@ p b { color: var(--text); font-weight: 800; }
 	}
 })();
 		</script>
+		<script>
+// Shader programs linked side by side (docs/web/shader-prelink.md). Godot links its ~300 programs one at a
+// time, waiting for each: over a minute. This links the same ones together, from a list made after the export
+// (tools/web_shaders.py -> index.shaders.json), starting while the game downloads, and when Godot links a
+// program whose sources match, that program answers in its place. Anything that doesn't match (a stale list,
+// a browser that asks for other sources, no list at all) is compiled and linked as usual.
+window.gemShaders = (() => {
+	const P = window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype;
+	const capturing = !!window.gemShadersCapture;  // set by tools/web_shaders.py before the page loads
+	const stats = { hits: 0, misses: 0, issued: 0, failed: 0 };  // read by tools/web_shaders.py
+	const none = { want() {}, stats };
+	// Phones ask for other sources, and have less memory to spare.
+	if (!P || (!capturing && navigator.maxTouchPoints > 0 && /Android|iPhone|iPad|Macintosh/.test(navigator.userAgent))) {
+		return none;
+	}
+	const LINK_STATUS = 0x8B82, COMPILE_STATUS = 0x8B81, VERTEX = 0x8B31, FRAGMENT = 0x8B30;
+	const real = {};
+	for (const name of ['createShader', 'shaderSource', 'compileShader', 'getShaderParameter', 'getShaderInfoLog', 'attachShader', 'linkProgram',
+		'deleteProgram', 'transformFeedbackVaryings', 'bindAttribLocation']) {
+		real[name] = P[name];
+	}
+	const canvas = document.getElementById('canvas');
+	let list = null;  // index.shaders.json, once it's here
+	let gl = null;  // the game's own context, made early with the attributes the game asks for
+	let wanted = '';  // the level being loaded
+	const known = new Set();  // keys of the sources in the list
+	const ready = new Map();  // program key -> programs linked (or linking) and not handed over yet
+	const byKey = new Map();  // program key -> its entry in the list
+	const out = new Map();  // program key -> how many of ours the game holds
+	const captured = { attributes: null, sources: new Map(), programs: new Map() };
+
+	// Two hashes and the length: enough to tell a few hundred sources apart.
+	function sourceKey(text) {
+		let a = 5381, b = 52711;
+		for (let i = 0; i < text.length; i++) {
+			const c = text.charCodeAt(i);
+			a = Math.imul(a, 33) ^ c;
+			b = Math.imul(b, 31) + c | 0;
+		}
+		return (a >>> 0).toString(36) + '.' + (b >>> 0).toString(36) + '.' + text.length;
+	}
+	const programKey = (vertex, fragment, feedback, attributes) =>
+		[vertex, fragment, JSON.stringify(feedback || 0), JSON.stringify(attributes || [])].join('|');
+
+	function sourceText(index) {
+		const lines = [];
+		for (const run of list.sources[index].runs) {  // a line's number, or [first, count] for lines in a row
+			if (typeof run === 'number') {
+				lines.push(list.lines[run]);
+			} else {
+				for (let i = 0; i < run[1]; i++) lines.push(list.lines[run[0] + i]);
+			}
+		}
+		return lines.join('\n');
+	}
+
+	// Starts one program of the list. Nothing here asks how it went: asking is what waits.
+	const shaders = new Map();
+	function issue(entry) {
+		const program = gl.createProgram();
+		for (const [index, type] of [[entry.v, VERTEX], [entry.f, FRAGMENT]]) {
+			let shader = shaders.get(index);
+			if (!shader) {
+				shader = real.createShader.call(gl, type);
+				real.shaderSource.call(gl, shader, sourceText(index));
+				real.compileShader.call(gl, shader);
+				shaders.set(index, shader);
+			}
+			real.attachShader.call(gl, program, shader);
+		}
+		for (const [location, name] of entry.a || []) real.bindAttribLocation.call(gl, program, location, name);
+		if (entry.t) real.transformFeedbackVaryings.call(gl, program, entry.t[0], entry.t[1]);
+		real.linkProgram.call(gl, program);
+		stats.issued++;
+		if (!ready.has(entry.key)) ready.set(entry.key, []);
+		ready.get(entry.key).push(program);
+	}
+
+	// Has the programs of `level` ready or on their way; without a level, those every level needs.
+	function fill(level) {
+		if (!gl) return;
+		for (const entry of list.programs) {
+			const counts = list.levels.map((name) => entry.n[name] || 0);
+			const need = level ? entry.n[level] || 0 : Math.min(...counts);
+			const have = (ready.get(entry.key) || []).length + (out.get(entry.key) || 0);
+			for (let i = have; i < need; i++) issue(entry);
+		}
+		gl.flush();
+	}
+
+	function want(level) {
+		const name = list ? list.levels.find((l) => l.toLowerCase() === String(level).toLowerCase()) : level;
+		if (!name) return;
+		wanted = name;
+		if (list) fill(name);
+	}
+
+	P.createShader = function (type) {
+		const shader = real.createShader.call(this, type);
+		if (shader) shader.gemType = type;
+		return shader;
+	};
+	P.shaderSource = function (shader, text) {
+		shader.gemSource = sourceKey(text);
+		if (capturing) captured.sources.set(shader.gemSource, text);
+		return real.shaderSource.call(this, shader, text);
+	};
+	// A source in the list is most likely part of a program that's ready: compiled only if it turns out not to be.
+	P.compileShader = function (shader) {
+		if (known.has(shader.gemSource)) {
+			shader.gemLater = true;
+			return;
+		}
+		return real.compileShader.call(this, shader);
+	};
+	P.getShaderParameter = function (shader, name) {
+		return shader.gemLater && name === COMPILE_STATUS ? true : real.getShaderParameter.call(this, shader, name);
+	};
+	P.getShaderInfoLog = function (shader) {
+		return shader.gemLater ? '' : real.getShaderInfoLog.call(this, shader);
+	};
+	P.attachShader = function (program, shader) {
+		(program.gemShaders || (program.gemShaders = [])).push(shader);
+		return real.attachShader.call(this, program, shader);
+	};
+	P.transformFeedbackVaryings = function (program, names, mode) {
+		program.gemFeedback = [Array.from(names), mode];
+		return real.transformFeedbackVaryings.call(this, program, names, mode);
+	};
+	P.bindAttribLocation = function (program, location, name) {
+		(program.gemAttributes || (program.gemAttributes = [])).push([location, name]);
+		return real.bindAttribLocation.call(this, program, location, name);
+	};
+	function compileLater(program) {
+		for (const shader of program.gemShaders || []) {
+			if (shader.gemLater) {
+				shader.gemLater = false;
+				real.compileShader.call(this, shader);
+			}
+		}
+	}
+	P.linkProgram = function (program) {
+		const halves = program.gemShaders || [];  // Godot attaches the fragment shader first, Emscripten the vertex
+		const vertex = halves.find((s) => s.gemType === VERTEX);
+		const fragment = halves.find((s) => s.gemType === FRAGMENT);
+		const key = vertex && fragment
+			? programKey(vertex.gemSource, fragment.gemSource, program.gemFeedback, program.gemAttributes) : '';
+		if (capturing && key) {
+			const entry = captured.programs.get(key) || { v: vertex.gemSource, f: fragment.gemSource,
+				t: program.gemFeedback, a: program.gemAttributes, count: 0 };
+			entry.count++;
+			captured.programs.set(key, entry);
+		}
+		const linked = ready.get(key);
+		if (linked && linked.length && this === gl) {
+			program.gemReady = linked.shift();
+			program.gemKey = key;
+			out.set(key, (out.get(key) || 0) + 1);
+			stats.hits++;
+			return;
+		}
+		stats.misses++;
+		compileLater.call(this, program);
+		return real.linkProgram.call(this, program);
+	};
+	P.deleteProgram = function (program) {
+		if (program && program.gemReady) {
+			const key = program.gemKey;
+			real.deleteProgram.call(this, program.gemReady);
+			program.gemReady = null;
+			out.set(key, out.get(key) - 1);
+			// The level being left lets go of it as the next one loads: if that needs it too, start another.
+			const entry = byKey.get(key);
+			if (wanted && ready.get(key).length + out.get(key) < (entry.n[wanted] || 0)) issue(entry);
+		}
+		return real.deleteProgram.call(this, program);
+	};
+	const getProgramParameter = P.getProgramParameter;
+	P.getProgramParameter = function (program, name) {
+		if (program.gemReady && name === LINK_STATUS && !getProgramParameter.call(this, program.gemReady, name)) {
+			stats.failed++;
+			real.deleteProgram.call(this, program.gemReady);
+			program.gemReady = null;
+			compileLater.call(this, program);
+			real.linkProgram.call(this, program);
+		}
+		return getProgramParameter.call(this, program.gemReady || program, name);
+	};
+	// Everything else that takes a program is answered by ours.
+	for (const name of ['useProgram', 'getProgramInfoLog', 'getUniformLocation', 'getUniform',
+		'getActiveUniform', 'getActiveUniforms', 'getUniformIndices', 'getUniformBlockIndex', 'uniformBlockBinding',
+		'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'getAttribLocation', 'getActiveAttrib',
+		'getFragDataLocation', 'getTransformFeedbackVarying', 'validateProgram']) {
+		const call = P[name];
+		P[name] = function (program, a, b) {
+			return call.call(this, (program && program.gemReady) || program, a, b);
+		};
+	}
+
+	if (capturing) {
+		const getContext = HTMLCanvasElement.prototype.getContext;
+		HTMLCanvasElement.prototype.getContext = function (type, attributes) {
+			if (this === canvas && type === 'webgl2' && !captured.attributes) captured.attributes = { ...attributes };
+			return getContext.call(this, type, attributes);
+		};
+	}
+
+	function start(data) {
+		const context = canvas.getContext('webgl2', data.attributes);
+		if (!context || !context.getExtension('KHR_parallel_shader_compile')) return;
+		for (const name of context.getSupportedExtensions()) {  // the ones Emscripten turns on
+			if (!/lose_context|debug/.test(name)) context.getExtension(name);
+		}
+		list = data;
+		gl = context;
+		for (const source of list.sources) known.add(source.key);
+		for (const entry of list.programs) {
+			entry.key = programKey(list.sources[entry.v].key, list.sources[entry.f].key, entry.t, entry.a);
+			byKey.set(entry.key, entry);
+		}
+		if (wanted) want(wanted); else fill('');
+	}
+
+	wanted = new URLSearchParams(window.location.search).get('level') || '';
+	fetch('index.shaders.json').then((r) => (r.ok ? r.json() : null)).then((data) => data && start(data))
+		.catch((error) => console.log('Shaders one at a time:', error));
+	return { want, stats, captured };
+})();
+		</script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":5404084,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":6561352,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -610,6 +839,10 @@ const engine = new Engine(GODOT_CONFIG);
 			setStage(name, total > 0 ? done / total : 0, total > 0 ? done + ' / ' + total : '');
 		},
 		ready: ready,
+		// The level about to load (SceneManager.travel): its shaders start being prepared now.
+		level: function (id) {
+			window.gemShaders.want(id);
+		},
 	};
 
 	// The page leaving without a press: a level without the warm-up, so nothing is waiting on START.
