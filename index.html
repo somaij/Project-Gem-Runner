@@ -482,6 +482,31 @@ p b { color: var(--text); font-weight: 800; }
 })();
 		</script>
 		<script>
+// A returning visitor gets this page fresh, but the game itself from a copy Godot's service worker saved, and
+// keeps getting it through every refresh until all the page's tabs are closed. So throw out a copy that isn't
+// this build's, and start again without it (docs/web/saved-copies.md).
+(async () => {
+	const worker = navigator.serviceWorker;
+	if (!window.caches || !worker || !worker.controller) return;
+	const text = await (await fetch('index.service.worker.js', { cache: 'no-store' })).text();
+	const [, version] = /CACHE_VERSION = '([^']+)'/.exec(text) || [];
+	const [, prefix] = /CACHE_PREFIX = '([^']+)'/.exec(text) || [];
+	if (!version || !prefix) return;
+	const old = (await caches.keys()).filter((key) => key.startsWith(prefix) && key !== prefix + version);
+	await Promise.all(old.map((key) => caches.delete(key)));
+	const registration = await worker.getRegistration();
+	if (registration) registration.update();
+	// Once per build and tab, so it can never go round in circles.
+	if (old.length && sessionStorage.getItem('gem-build') !== version) {
+		sessionStorage.setItem('gem-build', version);
+		// The browser may still hold files it fetched minutes ago: have it ask the server about each.
+		await Promise.all(['index.js', 'index.pck', 'index.wasm'].map((file) =>
+			fetch(file, { cache: 'no-cache' }).then((answer) => answer.blob())));
+		location.reload();
+	}
+})().catch((error) => console.log('Saved copy not checked:', error));
+		</script>
+		<script>
 // Shader programs linked side by side (docs/web/shader-prelink.md). Godot links its ~300 programs one at a
 // time, waiting for each: over a minute. This links the same ones together, from a list made after the export
 // (tools/web_shaders.py -> index.shaders.json), starting while the game downloads, and when Godot links a
@@ -712,7 +737,7 @@ window.gemShaders = (() => {
 		</script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":6561352,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":6481600,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
